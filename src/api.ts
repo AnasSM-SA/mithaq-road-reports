@@ -60,9 +60,9 @@ function getData<T>(result: { data: T | null; error: { message: string } | null 
   return result.data
 }
 
-async function invoke<T>(body: FormData | Record<string, unknown>): Promise<T> {
+async function invoke<T>(body: FormData | Record<string, unknown>, functionName = 'excavation-reports'): Promise<T> {
   if (!supabase) throw new Error('يحتاج هذا الإجراء إلى اتصال بالخادم.')
-  const result = await supabase.functions.invoke<T>('excavation-reports', { body })
+  const result = await supabase.functions.invoke<T>(functionName, { body })
   if (result.error) {
     const context = (result.error as { context?: unknown }).context
     const payload = context instanceof Response ? await context.json().catch(() => null) : null
@@ -70,6 +70,16 @@ async function invoke<T>(body: FormData | Record<string, unknown>): Promise<T> {
   }
   if (!result.data) throw new Error('لم يستجب الخادم.')
   return result.data
+}
+
+export async function signInGuest(contactEmail: string, attempt: { id: string; secret: string }) {
+  if (!supabase) throw new Error('يحتاج الدخول التجريبي إلى اتصال بالخادم.')
+  const session = await invoke<{ access_token: string; refresh_token: string }>({
+    contact_email: contactEmail,
+    request_id: attempt.id,
+    request_secret: attempt.secret,
+  }, 'mvp-login')
+  return supabase.auth.setSession(session)
 }
 
 export async function districts(): Promise<District[]> {

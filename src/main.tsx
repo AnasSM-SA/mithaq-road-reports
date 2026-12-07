@@ -266,38 +266,57 @@ function MyReports({ reports, canRead, openLogin, onStart, onOpen }: { reports: 
 function Login({ close }: { close: () => void }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [signup, setSignup] = useState(false)
+  const [mode, setMode] = useState<'guest' | 'signin' | 'signup'>('guest')
+  const [attempt, setAttempt] = useState(() => ({ id: crypto.randomUUID(), secret: crypto.randomUUID() }))
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
+  const isGuest = mode === 'guest'
+  const signup = mode === 'signup'
   async function run(action: () => Promise<{ data: { session: Session | null }; error: Error | null }>) {
     setBusy(true); setStatus('')
     try {
       const response = await action()
       if (response.error) {
         const code = (response.error as { code?: string }).code
-        setStatus(code === 'anonymous_provider_disabled' ? 'الدخول كضيف غير متاح حاليًا. استخدم حسابًا مسجلًا.' :
+        setStatus(code === 'email_not_confirmed' ? 'هذا الحساب بانتظار تأكيد البريد. يمكنك اختيار الدخول التجريبي.' :
           code === 'invalid_credentials' ? 'تأكد من البريد الإلكتروني وكلمة المرور.' : 'تعذر تسجيل الدخول. تحقق من البيانات أو أعد المحاولة.')
       } else if (response.data.session) close()
       else setStatus('تحقق من رابط تأكيد التسجيل في بريدك الإلكتروني.')
-    } catch { setStatus('تعذر الاتصال بخدمة تسجيل الدخول.') }
+    } catch (error) {
+      setStatus(isGuest && error instanceof Error ? error.message : 'تعذر الاتصال بخدمة تسجيل الدخول.')
+    }
     finally { setBusy(false) }
   }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const auth = api.supabase?.auth
-    if (!auth) return
-    void run(() => signup ? auth.signUp({ email, password, options: { emailRedirectTo: window.location.origin } }) : auth.signInWithPassword({ email, password }))
+    if (!auth || busy) return
+    const address = email.trim()
+    void run(() => {
+      if (isGuest) return api.signInGuest(address, attempt)
+      if (signup) return auth.signUp({ email: address, password, options: { emailRedirectTo: window.location.origin } })
+      return auth.signInWithPassword({ email: address, password })
+    })
   }
-  return <Modal title={signup ? 'إنشاء حساب' : 'تسجيل الدخول'} close={close}>
+  function changeMode(nextMode: typeof mode) {
+    setMode(nextMode)
+    setStatus('')
+    setPassword('')
+  }
+  return <Modal title={isGuest ? 'دخول تجريبي' : signup ? 'إنشاء حساب' : 'تسجيل الدخول'} close={close}>
     <form className="staff-form login-form" onSubmit={submit}>
-      <label>البريد الإلكتروني<input type="email" autoComplete="email" required dir="ltr" value={email} onChange={e => setEmail(e.target.value)} /></label>
-      <label>كلمة المرور<input type="password" minLength={8} autoComplete={signup ? 'new-password' : 'current-password'} required dir="ltr" value={password} onChange={e => setPassword(e.target.value)} /></label>
+      {isGuest && <p className="muted">أدخل بريدك للتواصل وابدأ مباشرة. تُحفظ جلسة التجربة في هذا المتصفح.</p>}
+      <label>البريد الإلكتروني<input type="email" autoComplete="email" maxLength={254} disabled={busy} required dir="ltr" value={email} onChange={event => {
+        setEmail(event.target.value)
+        if (isGuest) setAttempt({ id: crypto.randomUUID(), secret: crypto.randomUUID() })
+      }} /></label>
+      {!isGuest && <label>كلمة المرور<input type="password" minLength={8} autoComplete={signup ? 'new-password' : 'current-password'} disabled={busy} required dir="ltr" value={password} onChange={e => setPassword(e.target.value)} /></label>}
       {status && <p className="inline-note" role="status"><CircleAlert size={17} />{status}</p>}
-      <div className="form-actions"><button className="button primary" type="submit" disabled={busy}>{busy ? 'جارٍ التحقق…' : signup ? 'إنشاء الحساب' : 'دخول'}</button>
-        <button type="button" className="button secondary" disabled={busy} onClick={() => { setSignup(value => !value); setStatus('') }}>{signup ? 'لديّ حساب' : 'حساب جديد'}</button></div>
-      <button type="button" className="button quiet" disabled={busy} onClick={() => {
-        if (api.supabase) void run(() => api.supabase!.auth.signInAnonymously())
-      }}>متابعة كضيف من هذا الجهاز</button>
+      <div className="form-actions">
+        <button className="button primary" type="submit" disabled={busy}>{busy ? 'جارٍ الدخول…' : isGuest ? 'متابعة بالبريد' : signup ? 'إنشاء الحساب' : 'دخول'}</button>
+        <button type="button" className="button secondary" disabled={busy} onClick={() => changeMode(mode === 'signin' ? 'signup' : 'signin')}>{mode === 'signin' ? 'حساب جديد' : 'لديّ حساب'}</button>
+      </div>
+      {!isGuest && <button type="button" className="button quiet" disabled={busy} onClick={() => changeMode('guest')}>العودة للدخول التجريبي</button>}
     </form>
   </Modal>
 }

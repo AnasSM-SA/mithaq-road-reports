@@ -7,3 +7,6 @@ enable_anonymous_sign_ins = true
 
 [functions.excavation-reports]
 verify_jwt = false
+
+[functions.mvp-login]
+verify_jwt = false
