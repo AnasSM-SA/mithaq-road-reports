@@ -1,7 +1,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.120.0'
 import 'jsr:@supabase/functions-js/edge-runtime.d.ts'
-import { analyze, emptyAssessment } from '../_shared/gemini.ts'
-import type { Road } from '../_shared/types.ts'
+import { analyze, assessPhotoWithGemini, emptyAssessment } from '../_shared/gemini.ts'
+import type { DraftReview, Road } from '../_shared/types.ts'
 import { assessPhoto, imageModel, VisionError, visionCacheVersion, type VisionAssessment } from '../_shared/vision.ts'
 
 const db = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, {
@@ -103,20 +103,81 @@ async function upload(owner: string, data: Uint8Array) {
   checked(await photos.upload(path, data, { contentType: 'image/jpeg' }))
   return path
 }
+async function digest(data: Uint8Array) {
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map(byte => byte.toString(16).padStart(2, '0')).join('')
+}
 async function inspectImage(owner: string, data: Uint8Array, preview: boolean): Promise<VisionAssessment> {
-  const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map(byte => byte.toString(16).padStart(2, '0')).join('')
-  const digest = `${visionCacheVersion}:${hash}`
-  const cached = checked(await db.from('photo_inspections').select('result').eq('user_id', owner).eq('digest', digest).maybeSingle())
-  if (cached) return cached.result as VisionAssessment
-  const key = Deno.env.get('OPENAI_API_KEY')
-  if (!key?.trim()) throw new VisionError(401, 'KEY_MISSING')
+  const cacheKey = `${visionCacheVersion}:${await digest(data)}`
+  const cached = checked(await db.from('photo_inspections').select('result').eq('user_id', owner).eq('digest', cacheKey).maybeSingle())
+  if (cached) return { image_model: imageModel, ...cached.result } as VisionAssessment
   if (preview && !checked(await db.rpc('reserve_quality_scan', { p_owner: owner }))) {
     throw new InputError('وصلت إلى حد فحوص الصور لهذا اليوم.', 429)
   }
-  const result = await assessPhoto(key, data)
-  const save = await db.from('photo_inspections').upsert({ user_id: owner, digest, result })
+  let result: VisionAssessment
+  try {
+    const key = Deno.env.get('OPENAI_API_KEY')?.trim() || checked(await db.rpc('read_mithaq_openai_secret'))
+    if (typeof key !== 'string' || !key.trim()) throw new VisionError(401, 'KEY_MISSING')
+    result = { ...await assessPhoto(key, data), image_model: imageModel }
+  } catch {
+    return assessPhotoWithGemini(await geminiKey(), data)
+  }
+  const save = await db.from('photo_inspections').upsert({ user_id: owner, digest: cacheKey, result })
   if (save.error) console.warn('Photo assessment could not be cached.')
   return result
+}
+
+function draftFields(form: FormData) {
+  const value = form.get('fields')
+  if (typeof value !== 'string' || value.length > 6000) throw new InputError('حقول البلاغ غير صالحة.')
+  const fields = JSON.parse(value)
+  if (!fields || !roads.includes(fields.road) || fields.consent !== true) {
+    throw new InputError('أكّد نوع الطريق والموافقة على معالجة البلاغ.')
+  }
+  return {
+    requestId: identifier(fields.request_id), description: field(fields.description, 1000, 10),
+    lat: coordinate(fields.lat, 90), lng: coordinate(fields.lng, 180), road: fields.road as Road,
+  }
+}
+
+async function draftFingerprint(draft: ReturnType<typeof draftFields>, image: Uint8Array | null) {
+  return digest(new TextEncoder().encode(JSON.stringify([draft, image ? await digest(image) : null])))
+}
+
+async function reviewDraft(owner: string, draft: ReturnType<typeof draftFields>, image: Uint8Array | null) {
+  if (!checked(await db.rpc('reserve_quality_scan', { p_owner: owner }))) {
+    throw new InputError('وصلت إلى حد مراجعات البلاغات لهذا اليوم.', 429)
+  }
+  const assessment = await analyze(geminiKey, draft.description, draft.road,
+    image ? () => inspectImage(owner, image, false) : undefined)
+  const review: DraftReview = {
+    id: crypto.randomUUID(),
+    description_fit: assessment.description_fit ?? 'unavailable',
+    description_note: assessment.description_note ?? null,
+    photo_fit: !image ? 'omitted' : assessment.quality === 'unusable' ? 'needs_changes' : assessment.quality ? 'suitable' : 'unavailable',
+    assessment,
+  }
+  checked(await db.from('photo_inspections').upsert({
+    user_id: owner, digest: `draft:v1:${draft.requestId}`,
+    result: { review, fingerprint: await draftFingerprint(draft, image) }, created_at: new Date().toISOString(),
+  }))
+  return review
+}
+
+async function reviewedDraft(owner: string, draft: ReturnType<typeof draftFields>, image: Uint8Array | null, reviewId: string) {
+  const saved = checked(await db.from('photo_inspections').select('result')
+    .eq('user_id', owner).eq('digest', `draft:v1:${draft.requestId}`)
+    .gt('created_at', new Date(Date.now() - 15 * 60_000).toISOString()).maybeSingle())
+  const review = saved?.result?.review as DraftReview | undefined
+  if (!review || review.id !== reviewId || saved?.result?.fingerprint !== await draftFingerprint(draft, image)) {
+    throw new InputError('تغيّر البلاغ أو انتهت مدة المراجعة. أعد الفحص قبل الإرسال.', 409)
+  }
+  if (review.description_fit === 'needs_changes' || review.photo_fit === 'needs_changes') {
+    throw new InputError('عدّل الحقول المشار إليها ثم أعد الفحص.', 422)
+  }
+  if (review.description_fit !== 'suitable' || (image ? review.photo_fit !== 'suitable' : review.photo_fit !== 'omitted')) {
+    throw new InputError('تعذّر إكمال الفحص. أعد المحاولة قبل الإرسال.', 503)
+  }
+  return review.assessment
 }
 
 async function processReport(id: string, version: string) {
@@ -135,8 +196,7 @@ async function processReport(id: string, version: string) {
       return inspectImage(claimed.user_id, new Uint8Array(await file.arrayBuffer()), false)
     } : undefined
     const assessment = await analyze(geminiKey, claimed.description, claimed.road, inspection)
-    const analysis = { ...assessment, image_model: assessment.quality ? imageModel : null }
-    checked(await db.from('reports').update({ analysis }).eq('id', id).eq('analysis_version', version))
+    checked(await db.from('reports').update({ analysis: assessment }).eq('id', id).eq('analysis_version', version))
     return
   } catch {
     // Saving an analysis failure keeps the underlying report available for staff.
@@ -169,22 +229,18 @@ Deno.serve(async request => {
         const inspection = await inspectImage(owner, image, true)
         return send({ quality: inspection.quality, quality_note: inspection.quality_note })
       }
-      if (action === 'submit') {
-        const value = form.get('fields')
-        if (typeof value !== 'string' || value.length > 6000) throw new InputError('حقول البلاغ غير صالحة.')
-        const fields = JSON.parse(value)
-        const requestId = identifier(fields.request_id)
-        const description = field(fields.description, 1000, 10)
-        const lat = coordinate(fields.lat, 90)
-        const lng = coordinate(fields.lng, 180)
-        const road = fields.road as Road
-        if (!roads.includes(road) || fields.consent !== true) throw new InputError('أكّد نوع الطريق والموافقة على معالجة البلاغ.')
+      if (action === 'review_draft') return send(await reviewDraft(owner, draftFields(form), image))
+      if (action === 'submit' || action === 'confirm_report') {
+        const draft = draftFields(form)
+        const { requestId, description, lat, lng, road } = draft
         const existing = checked(await db.from('reports').select(`${publicReport},analysis_version`)
           .eq('user_id', owner).eq('request_id', requestId).maybeSingle())
         if (existing) {
-          queue(existing.id, existing.analysis_version)
+          if (existing.analysis?.status === 'pending') queue(existing.id, existing.analysis_version)
           return send(existing)
         }
+        const assessment = action === 'confirm_report'
+          ? await reviewedDraft(owner, draft, image, identifier(form.get('review_id'))) : null
         const path = image ? await upload(owner, image) : null
         let row
         try {
@@ -197,7 +253,13 @@ Deno.serve(async request => {
           throw error
         }
         if (path && row.photo_path !== path) await photos.remove([path])
-        queue(row.id, row.analysis_version)
+        if (assessment) {
+          const updated = await db.from('reports').update({ analysis: assessment })
+            .eq('id', row.id).eq('analysis_version', row.analysis_version).eq('analysis->>status', 'pending')
+            .select('analysis').maybeSingle()
+          if (!updated.error && updated.data) row.analysis = updated.data.analysis
+          else queue(row.id, row.analysis_version)
+        } else queue(row.id, row.analysis_version)
         const { user_id: _owner, request_id: _request, analysis_version: _version, ...visible } = row
         return send(visible, 201)
       }

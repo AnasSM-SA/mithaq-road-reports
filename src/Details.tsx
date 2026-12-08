@@ -13,7 +13,7 @@ export function Modal({ children, title, close }: { children: ReactNode; title: 
   }, [])
 
   return (
-    <dialog ref={dialog} className="dialog" aria-label={title} onCancel={close}
+    <dialog ref={dialog} className="dialog" aria-label={title} onCancel={event => { event.preventDefault(); close() }}
       onClick={event => { if (event.target === event.currentTarget) close() }}>
       <div className="dialog-inner">
         <header className="dialog-header"><h2>{title}</h2><button className="icon-button" onClick={close} aria-label="إغلاق"><X size={21} /></button></header>
@@ -115,6 +115,10 @@ export function ReportDetails({ report, close, onChange, canEdit }: { report: Re
     <Modal title="تفاصيل البلاغ" close={close}>
       <div className="detail-top"><b className="reference" dir="ltr">{report.reference}</b><span className="badge neutral">{reviewLabels[report.review]}</span><span className="muted">{formatDate(report.created_at)}</span></div>
       <p className="report-description">{report.description}</p>
+      <div className="detail-grid">
+        <div><span>نوع الطريق</span><strong>{roadLabels[report.road]}</strong></div>
+        <div><span>إحداثيات الموقع</span><strong dir="ltr">{report.lat.toFixed(5)}, {report.lng.toFixed(5)}</strong></div>
+      </div>
       {photo && report.photo_path && <img className="detail-photo" src={photo} alt="صورة البلاغ" />}
       <AssessmentPanel value={report.analysis} />
       {canEdit && report.review !== 'rejected' && <div className="detail-actions">

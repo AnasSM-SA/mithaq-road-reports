@@ -1,6 +1,7 @@
 import { createClient, type Session } from '@supabase/supabase-js'
 import { demoCases, demoDistrict, demoEvents, demoReports } from './demo'
-import { distance, isResolved, type Assessment, type Case, type District, type Event, type Point, type Report, type Risk, type Road, type Stage } from './types'
+import { distance, isResolved, type Case, type District, type Event, type Point, type Report, type Risk, type Road, type Stage } from './types'
+import type { DraftReview } from '../supabase/functions/_shared/types'
 
 const url = import.meta.env.VITE_SUPABASE_URL?.trim()
 const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim()
@@ -146,14 +147,21 @@ export async function photoUrl(path: string) {
   return getData(await supabase.storage.from('report-photos').createSignedUrl(path, 300)).signedUrl
 }
 
-export async function inspectPhoto(photo: File) {
+function draftForm(action: string, draft: Draft) {
   const form = new FormData()
-  form.set('action', 'quality')
-  form.set('photo', photo)
-  return invoke<Pick<Assessment, 'quality' | 'quality_note'>>(form)
+  const { photo, ...fields } = draft
+  form.set('action', action)
+  form.set('fields', JSON.stringify(fields))
+  if (photo) form.set('photo', photo)
+  return form
 }
 
-export async function submit(draft: Draft): Promise<Report> {
+export async function reviewDraft(draft: Draft): Promise<DraftReview> {
+  if (supabase) return invoke<DraftReview>(draftForm('review_draft', draft))
+  return { id: null, description_fit: 'unavailable', description_note: null, photo_fit: draft.photo ? 'unavailable' : 'omitted', assessment: null }
+}
+
+export async function submit(draft: Draft, reviewId: string | null): Promise<Report> {
   if (!supabase) {
     const existing = readDemo(demoKey, demoReports)
     const match = existing.find(row => row.id === draft.request_id)
@@ -168,10 +176,9 @@ export async function submit(draft: Draft): Promise<Report> {
     writeDemo(demoKey, [row, ...readDemo(demoKey, demoReports).filter(item => item.id !== row.id)])
     return row
   }
-  const form = new FormData()
-  form.set('action', 'submit')
-  form.set('fields', JSON.stringify({ request_id: draft.request_id, description: draft.description, lat: draft.lat, lng: draft.lng, road: draft.road, consent: draft.consent }))
-  if (draft.photo) form.set('photo', draft.photo)
+  if (!reviewId) throw new Error('أعد فحص البلاغ قبل الإرسال.')
+  const form = draftForm('confirm_report', draft)
+  form.set('review_id', reviewId)
   return invoke<Report>(form)
 }
 
